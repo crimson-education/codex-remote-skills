@@ -1,20 +1,26 @@
 ---
 name: codex-remote-app
-description: "Manage Crimson remote workspace runtime processes via codex-remote-app (web/api/scheduler/all), including startup order, DB prechecks, and common troubleshooting."
+description: "Default runtime launcher for Crimson remote workspace. With no user input, bring up full stack (api/scheduler/web), install dependencies, run get-env, run API migration, and provide Postgres pod connection guidance."
 ---
 
 # Codex Remote App
 
-Use this skill after remote workspace is connected and repository bootstrap is done (or can be auto-bootstrapped by `codex-remote-app`).
+Use this skill after remote workspace is connected.
 
-## Purpose
+## Default Behavior (No Extra User Input)
 
-Run and manage app processes inside remote workspace for `crimson-app`:
+When user does not provide a specific app/action, treat this skill as **full startup mode**:
 
-1. `web`
-2. `api`
-3. `scheduler`
-4. `all` (ordered startup)
+1. ensure repo is initialized (`codex-remote-init`)
+2. install dependencies (root + required packages)
+3. run `get-env`
+4. verify DB points to workspace Postgres service
+5. run API database migration
+6. start all services (`api -> scheduler -> web`)
+
+Default command path:
+
+1. `codex-remote-app up --repo crimson-app --app all`
 
 ## Command Interface
 
@@ -31,27 +37,62 @@ Run and manage app processes inside remote workspace for `crimson-app`:
 4. Help:
    - `codex-remote-app --help`
 
+## Standard Bring-Up Playbook
+
+If user says “start” or gives no extra details, run this sequence:
+
+1. `codex-remote-init`
+2. `cd /home/dev/workspace/crimson-app`
+3. `npm ci`
+4. `npm run install-all -- --legacy-peer-deps` (if required by package compatibility)
+5. `npm run link-all`
+6. `npm run link-build`
+7. `npm run get-env`
+8. verify DB env still points to workspace postgres service
+9. `cd services/api && npm run migration`
+10. `cd /home/dev/workspace/crimson-app && codex-remote-app up --repo crimson-app --app all`
+
+If `npm run get-env` is blocked by AWS permission, continue with startup using existing env and report warning.
+
+## DB Variable Priority (Important)
+
+1. Kubernetes-injected process env (`DB_*`) has highest priority.
+2. `local.env` loaded by `dotenv` should not override already-set process env.
+3. Do not `source local.env` into shell before migration/start unless intentionally overriding values.
+
 ## Runtime Behavior
 
-1. Repository profile is currently fixed to `--repo crimson-app`.
+1. Repository profile is fixed to `--repo crimson-app`.
 2. If repository is missing, tool auto-runs `codex-remote-init`.
-3. `npm run get-env` is best-effort (warning only on failure).
-4. For `api`, `scheduler`, `all`, tool checks DB env and DB TCP reachability before startup.
-5. `up --app all` starts in deterministic order:
+3. For `api`, `scheduler`, `all`, tool checks DB env and DB TCP reachability before startup.
+4. `up --app all` starts in deterministic order:
    - `api` -> `scheduler` -> `web`
-6. PID/log files are written to:
+5. PID/log files are written to:
    - `${WORKSPACE_DIR}/.codex-remote-app`
 
-## Recommended Usage Flow
+## How To Connect To The Dedicated Postgres Pod
 
-1. Initialize repository (explicitly or rely on auto-bootstrap):
-   - `codex-remote-init`
-2. Start full stack:
-   - `codex-remote-app up --repo crimson-app --app all`
-3. If only frontend needed:
-   - `codex-remote-app up --repo crimson-app --app web`
-4. Stop all when done:
-   - `codex-remote-app down --repo crimson-app --app all`
+Workspace is expected to use DB env vars injected by Helm:
+
+1. `DB_HOST` (usually `<workspace-release>-postgres` service DNS)
+2. `DB_PORT` (usually `5432`)
+3. `DB_USER`
+4. `DB_PASSWORD`
+5. `DB_DATABASE`
+
+Quick checks from workspace shell:
+
+1. `echo "$DB_HOST:$DB_PORT $DB_USER $DB_DATABASE"`
+2. `timeout 3 bash -lc '>/dev/tcp/$DB_HOST/$DB_PORT' && echo ok || echo failed`
+
+Optional direct SQL check (if `psql` is installed):
+
+1. `PGPASSWORD="$DB_PASSWORD" psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_DATABASE" -c 'select 1'`
+
+Kubernetes-side checks:
+
+1. `kubectl -n codex get pods,svc | grep postgres`
+2. verify workspace release points to its own postgres service
 
 ## Quick Checks
 
@@ -66,13 +107,15 @@ Run and manage app processes inside remote workspace for `crimson-app`:
 
 1. DB precheck failed (`api`/`scheduler`/`all`):
    - verify `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_DATABASE`
-   - verify per-user Postgres service is Ready
-2. Dependency install is too slow:
-   - use `--skip-install` only if deps are already present
-3. `npm run get-env` fails:
-   - startup continues; fix AWS/env permissions separately if needed
-4. App fails immediately after start:
-   - inspect app log in `${WORKSPACE_DIR}/.codex-remote-app/`
+   - verify per-user Postgres pod/service is Ready
+2. Migration fails due to missing modules:
+   - complete install/link flow before rerunning migration
+3. Private npm package 404/401:
+   - verify `~/.npmrc` and registry auth secret wiring
+4. `npm run get-env` fails:
+   - startup can continue; fix AWS permission separately
+5. App fails immediately after start:
+   - inspect logs in `${WORKSPACE_DIR}/.codex-remote-app/`
 
 ## Safety Notes
 
